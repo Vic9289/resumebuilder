@@ -36,6 +36,13 @@ yarn-error.log*
 # vercel
 .vercel
 
+# resume builder disk cache
+/.cache/
+
+# personal resume data — stays on disk, never committed
+/resume.txt
+/resume-*.pdf
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
