@@ -1,5 +1,6 @@
 import { RoleType, CoverLetter, CompanyIntel } from "@/types/resume";
-import { callClaudeWithRetry, stripMarkdownFences } from "@/lib/scrape/fetch-utils";
+import { callAgentWithRetry, stripMarkdownFences } from "@/lib/scrape/fetch-utils";
+import { AgentProvider } from "@/lib/agents";
 
 const COVER_LETTER_SCHEMA = {
   type: "object",
@@ -183,6 +184,7 @@ Return ONLY valid JSON matching the schema. Fields:
 }
 
 interface GenerateCoverLetterOptions {
+  provider?: AgentProvider;
   model?: "haiku" | "sonnet" | "opus";
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -199,7 +201,8 @@ export async function generateCoverLetter(
 ): Promise<CoverLetter> {
   const prompt = buildCoverLetterPrompt(aboutMe, jobDescription, companyName, roleType, companyIntel);
 
-  const raw = await callClaudeWithRetry(prompt, {
+  const raw = await callAgentWithRetry(prompt, {
+    provider: options.provider,
     model: options.model || "sonnet",
     timeoutMs: options.timeoutMs || 240000,
     signal: options.signal,

@@ -1,249 +1,33 @@
-import { spawn } from "child_process";
-import * as os from "os";
 import * as cheerio from "cheerio";
+import { runAgentOnce, AgentCallOptions, ModelTier } from "@/lib/agents";
 
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-const MINIMAL_SYSTEM_PROMPT =
-  "You are an expert assistant. Follow the user's instructions exactly. When asked to output JSON, output only valid JSON with no preamble, commentary, or markdown fences.";
-
-export interface CallClaudeOptions {
-  model?: "haiku" | "sonnet" | "opus";
-  timeoutMs?: number;
-  jsonSchema?: object;
-  allowedTools?: string[];
-  addDirs?: string[];
-  signal?: AbortSignal;
-  label?: string;
-  /** Path to a file whose contents become the full system prompt. Overrides MINIMAL_SYSTEM_PROMPT. */
-  systemPromptFile?: string;
-  /** Effort level: lower = faster (disables extended thinking). Default "low". */
-  effort?: "low" | "medium" | "high" | "max";
-}
-
-interface ClaudeJsonEnvelope {
-  type: string;
-  subtype?: string;
-  is_error?: boolean;
-  result?: string;
-  structured_output?: unknown;
-}
-
-function runClaudeOnce(
-  prompt: string,
-  opts: CallClaudeOptions
-): Promise<string> {
-  const model = opts.model || "haiku";
-  const timeoutMs = opts.timeoutMs || 60000;
-
-  // Always use --output-format json so we get the envelope with metadata.
-  // Without --json-schema, we parse the `result` field; with it, we parse `structured_output`.
-  const useJsonEnvelope = true;
-
-  const effort = opts.effort || "low";
-  const args = [
-    "-p",
-    "--output-format",
-    "json",
-    "--model",
-    model,
-    "--effort",
-    effort,
-    "--no-session-persistence",
-    "--disable-slash-commands",
-    // --bare would skip hooks/LSP/auto-memory etc. for faster startup, but it
-    // also disables OAuth/keychain auth. Only safe to enable when
-    // ANTHROPIC_API_KEY is set in the environment.
-    ...(process.env.ANTHROPIC_API_KEY ? ["--bare"] : []),
-  ];
-
-  if (opts.systemPromptFile) {
-    args.push("--system-prompt-file", opts.systemPromptFile);
-  } else {
-    args.push("--system-prompt", MINIMAL_SYSTEM_PROMPT);
-  }
-
-  if (opts.allowedTools && opts.allowedTools.length > 0) {
-    args.push("--tools", opts.allowedTools.join(","));
-  } else {
-    args.push("--tools", "");
-  }
-
-  if (opts.jsonSchema) {
-    args.push("--json-schema", JSON.stringify(opts.jsonSchema));
-  }
-
-  if (opts.addDirs && opts.addDirs.length > 0) {
-    args.push("--add-dir", ...opts.addDirs);
-  }
-
-  const label = opts.label || "claude";
-  const startedAt = Date.now();
-
-  return new Promise((resolve, reject) => {
-    if (opts.signal?.aborted) {
-      reject(new Error(`[${label}] aborted before spawn`));
-      return;
-    }
-
-    console.log(`[${label}] spawning (${model}, timeout ${Math.round(timeoutMs / 1000)}s)`);
-
-    // detached: true creates a new process group so we can kill the whole tree
-    // (the claude CLI spawns helper children that would otherwise orphan on SIGTERM).
-    const proc = spawn("claude", args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: os.tmpdir(),
-      env: process.env,
-      detached: true,
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let killTimer: NodeJS.Timeout | null = null;
-    proc.stdout.on("data", (d: Buffer) => {
-      stdout += d.toString();
-    });
-    proc.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString();
-    });
-
-    const killTree = (sig: NodeJS.Signals) => {
-      if (!proc.pid) return;
-      try {
-        process.kill(-proc.pid, sig);
-      } catch {
-        try {
-          proc.kill(sig);
-        } catch {}
-      }
-    };
-
-    const cleanupAbort = () => {
-      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-    };
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanupAbort();
-      killTree("SIGTERM");
-      killTimer = setTimeout(() => killTree("SIGKILL"), 1500);
-      console.log(`[${label}] aborted by client after ${Math.round((Date.now() - startedAt) / 1000)}s`);
-      reject(new Error(`[${label}] aborted by client`));
-    };
-
-    if (opts.signal) opts.signal.addEventListener("abort", onAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanupAbort();
-      killTree("SIGTERM");
-      killTimer = setTimeout(() => killTree("SIGKILL"), 2000);
-      console.log(`[${label}] timed out after ${timeoutMs}ms`);
-      reject(new Error(`Claude (${model}) timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    proc.on("close", (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanupAbort();
-      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-      if (code !== 0) {
-        const detail = [
-          stderr.trim() && `stderr: ${stderr.trim().slice(0, 500)}`,
-          stdout.trim() && `stdout: ${stdout.trim().slice(0, 500)}`,
-        ]
-          .filter(Boolean)
-          .join(" | ");
-        console.log(`[${label}] exited ${code} after ${elapsedSec}s`);
-        reject(new Error(`Claude (${model}) exited ${code}: ${detail || "no output"}`));
-        return;
-      }
-      if (!stdout.trim()) {
-        console.log(`[${label}] empty output after ${elapsedSec}s`);
-        reject(new Error(`Claude (${model}) returned empty output. stderr: ${stderr.trim().slice(0, 300)}`));
-        return;
-      }
-      console.log(`[${label}] done in ${elapsedSec}s`);
-
-      if (useJsonEnvelope) {
-        try {
-          const envelope = JSON.parse(stdout.trim()) as ClaudeJsonEnvelope;
-          if (envelope.is_error) {
-            reject(new Error(`Claude (${model}) envelope error: ${envelope.result || "unknown"}`));
-            return;
-          }
-          if (envelope.structured_output !== undefined && envelope.structured_output !== null) {
-            resolve(JSON.stringify(envelope.structured_output));
-            return;
-          }
-          if (typeof envelope.result === "string") {
-            resolve(envelope.result);
-            return;
-          }
-          reject(
-            new Error(
-              `Claude (${model}) envelope missing structured_output and result. Raw: ${stdout.slice(0, 300)}`
-            )
-          );
-          return;
-        } catch (parseErr) {
-          const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-          reject(new Error(`Failed to parse Claude envelope JSON: ${msg}. Raw: ${stdout.slice(0, 300)}`));
-          return;
-        }
-      }
-
-      resolve(stdout);
-    });
-
-    proc.on("error", (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanupAbort();
-      reject(new Error(`Failed to spawn claude: ${err.message}`));
-    });
-
-    proc.stdin.write(prompt);
-    proc.stdin.end();
-  });
-}
-
-export async function callClaude(
-  prompt: string,
-  model: "haiku" | "sonnet" | "opus" = "haiku",
-  timeoutMs = 60000
-): Promise<string> {
-  return callClaudeWithRetry(prompt, { model, timeoutMs });
-}
+/**
+ * Retained name for the many existing call sites. The options now carry an
+ * optional `provider`, so the same helpers drive Claude or Codex.
+ */
+export type CallClaudeOptions = AgentCallOptions;
 
 function isUnretryable(msg: string): boolean {
   return (
-    msg.includes("Failed to spawn claude") ||
+    msg.includes("Failed to spawn") ||
     msg.includes("aborted by client") ||
     msg.includes("timed out after")
   );
 }
 
-export async function callClaudeWithRetry(
+export async function callAgentWithRetry(
   prompt: string,
-  opts: CallClaudeOptions = {},
+  opts: AgentCallOptions = {},
   maxAttempts = 2
 ): Promise<string> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (opts.signal?.aborted) throw new Error(`[${opts.label || "claude"}] aborted by client`);
+    if (opts.signal?.aborted) throw new Error(`[${opts.label || "agent"}] aborted by client`);
     try {
-      return await runClaudeOnce(prompt, opts);
+      return await runAgentOnce(prompt, opts);
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
@@ -257,17 +41,17 @@ export async function callClaudeWithRetry(
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
-export async function callClaudeJSON<T>(
+export async function callAgentJSON<T>(
   prompt: string,
   schema: object,
-  opts: Omit<CallClaudeOptions, "jsonSchema"> = {},
+  opts: Omit<AgentCallOptions, "jsonSchema"> = {},
   maxAttempts = 2
 ): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (opts.signal?.aborted) throw new Error(`[${opts.label || "claude"}] aborted by client`);
+    if (opts.signal?.aborted) throw new Error(`[${opts.label || "agent"}] aborted by client`);
     try {
-      const raw = await runClaudeOnce(prompt, { ...opts, jsonSchema: schema });
+      const raw = await runAgentOnce(prompt, { ...opts, jsonSchema: schema });
       const cleaned = stripMarkdownFences(raw);
       try {
         return JSON.parse(cleaned) as T;
@@ -287,6 +71,20 @@ export async function callClaudeJSON<T>(
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
+
+export async function callClaude(
+  prompt: string,
+  model: ModelTier = "haiku",
+  timeoutMs = 60000
+): Promise<string> {
+  return callAgentWithRetry(prompt, { model, timeoutMs });
+}
+
+/** @deprecated Prefer callAgentWithRetry — this is the same function under its old name. */
+export const callClaudeWithRetry = callAgentWithRetry;
+
+/** @deprecated Prefer callAgentJSON — this is the same function under its old name. */
+export const callClaudeJSON = callAgentJSON;
 
 export function stripMarkdownFences(text: string): string {
   let cleaned = text.trim();

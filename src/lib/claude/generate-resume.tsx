@@ -1,5 +1,6 @@
 import { RoleType, TailoredResume, CompanyIntel } from "@/types/resume";
-import { callClaudeWithRetry, stripMarkdownFences } from "@/lib/scrape/fetch-utils";
+import { callAgentWithRetry, stripMarkdownFences } from "@/lib/scrape/fetch-utils";
+import { AgentProvider } from "@/lib/agents";
 import { buildPrompt } from "./prompts";
 import { renderPdfWithRetry } from "@/lib/pdf-render";
 import { analyzePdfFill } from "@/lib/pdf-page-count";
@@ -136,6 +137,7 @@ interface ResumeJson {
 }
 
 interface GenerateResumeOptions {
+  provider?: AgentProvider;
   model?: "haiku" | "sonnet" | "opus";
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -221,14 +223,15 @@ function assembleResume(
   };
 }
 
-async function callClaudeForJson(
+async function callAgentForJson(
   prompt: string,
   model: "haiku" | "sonnet" | "opus",
   timeoutMs: number,
   signal: AbortSignal | undefined,
-  label: string
+  label: string,
+  provider: AgentProvider | undefined
 ): Promise<ResumeJson> {
-  const raw = await callClaudeWithRetry(prompt, { model, timeoutMs, signal, label });
+  const raw = await callAgentWithRetry(prompt, { model, timeoutMs, signal, label, provider });
   const cleaned = stripMarkdownFences(raw);
   try {
     return JSON.parse(cleaned) as ResumeJson;
@@ -269,7 +272,14 @@ export async function generateResume(
   const progress = options.onProgress || (() => {});
 
   progress("resume:start", `${roleType} (${model})`);
-  let parsed = await callClaudeForJson(basePrompt, model, timeoutMs, options.signal, label);
+  let parsed = await callAgentForJson(
+    basePrompt,
+    model,
+    timeoutMs,
+    options.signal,
+    label,
+    options.provider
+  );
   const firstError = validateResumeFit(parsed, roleType);
   if (firstError) console.log(`[${label}] validation warning: ${firstError}`);
 
@@ -329,12 +339,13 @@ export async function generateResume(
       : buildExpandPrompt(basePrompt, prevJson, metrics.fillRatio);
 
     try {
-      parsed = await callClaudeForJson(
+      parsed = await callAgentForJson(
         fitPrompt,
         model,
         timeoutMs,
         options.signal,
-        `${label}:${action}${attempt}`
+        `${label}:${action}${attempt}`,
+        options.provider
       );
       resume = assembleResume(parsed, roleType, companyName);
     } catch (err) {

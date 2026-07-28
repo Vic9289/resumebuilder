@@ -18,6 +18,11 @@ import { toast } from "sonner";
 const BATCHES_KEY = "rb-batches";
 const CURRENT_BATCH_KEY = "rb-current-batch";
 const COVER_KEY = "rb-cover";
+const PROVIDER_KEY = "rb-provider";
+
+/** Agent CLIs the backend can drive. Both run on a subscription, not an API key. */
+const PROVIDERS = ["claude", "codex"] as const;
+type Provider = (typeof PROVIDERS)[number];
 const MAX_HISTORY = 30;
 
 const ALL_ROLES: RoleType[] = [
@@ -64,6 +69,7 @@ export default function Home() {
   const [history, setHistory] = useState<ApplicationBatch[]>([]);
   const [pasteText, setPasteText] = useState("");
   const [enableCoverLetter, setEnableCoverLetter] = useState(false);
+  const [provider, setProvider] = useState<Provider>("claude");
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -87,6 +93,8 @@ export default function Home() {
       if (h) setHistory(JSON.parse(h) as ApplicationBatch[]);
     } catch {}
     setEnableCoverLetter(localStorage.getItem(COVER_KEY) === "1");
+    const savedProvider = localStorage.getItem(PROVIDER_KEY);
+    if (PROVIDERS.includes(savedProvider as Provider)) setProvider(savedProvider as Provider);
   }, []);
 
   // Auto-save current batch (debounced 400ms; warns once on quota)
@@ -107,6 +115,12 @@ export default function Home() {
       localStorage.setItem(COVER_KEY, enableCoverLetter ? "1" : "0");
     } catch {}
   }, [enableCoverLetter]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROVIDER_KEY, provider);
+    } catch {}
+  }, [provider]);
 
   // History save: trim until it fits if quota exceeded. If we had to trim, sync
   // the React state to what's actually persisted so we don't keep re-trying the
@@ -347,6 +361,7 @@ export default function Home() {
         company: r.company,
       })),
       enableCoverLetter,
+      provider,
     };
 
     try {
@@ -585,15 +600,32 @@ export default function Home() {
           }}
         />
         <div className="flex items-center justify-between gap-3">
-          <label className="flex items-center gap-2 text-[12px] text-foreground/60 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={enableCoverLetter}
-              onChange={(e) => setEnableCoverLetter(e.target.checked)}
-              className="h-3.5 w-3.5 accent-foreground"
-            />
-            <span>Also generate cover letters</span>
-          </label>
+          <div className="flex items-center gap-4">
+            <label className="flex items-center gap-2 text-[12px] text-foreground/60 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={enableCoverLetter}
+                onChange={(e) => setEnableCoverLetter(e.target.checked)}
+                className="h-3.5 w-3.5 accent-foreground"
+              />
+              <span>Also generate cover letters</span>
+            </label>
+            <label className="flex items-center gap-2 text-[12px] text-foreground/60 select-none">
+              <span>Agent</span>
+              <select
+                value={provider}
+                onChange={(e) => setProvider(e.target.value as Provider)}
+                disabled={loading}
+                className="rounded-md border border-foreground/15 bg-transparent px-1.5 py-0.5 text-[12px] outline-none disabled:opacity-50"
+              >
+                {PROVIDERS.map((p) => (
+                  <option key={p} value={p}>
+                    {p === "claude" ? "Claude" : "Codex"}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
           <div className="flex items-center gap-3">
             {loading && (
               <span className="text-[11px] text-foreground/50 tabular-nums">

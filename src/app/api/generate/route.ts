@@ -5,6 +5,7 @@ import { generateCoverLetter } from "@/lib/claude/generate-cover-letter";
 import { extractJobs, ScrapedJob } from "@/lib/scrape/extract-job";
 import { loadBaselineResumes } from "@/lib/baseline-resumes";
 import { guessRole } from "@/lib/role-guess";
+import { AgentProvider, isAgentProvider, resolveProvider } from "@/lib/agents";
 
 interface UrlEntry {
   url: string;
@@ -33,6 +34,7 @@ This resume should demonstrate mastery of the core skills and responsibilities e
 interface GenerateJobOptions {
   skipCoverLetter?: boolean;
   signal?: AbortSignal;
+  provider?: AgentProvider;
   model?: "haiku" | "sonnet" | "opus";
   timeoutMs?: number;
   onProgress?: (event: string, detail?: string) => void;
@@ -56,6 +58,7 @@ async function generateForJob(
         role,
         job.companyIntel,
         {
+          provider: options.provider,
           model: options.model,
           signal: options.signal,
           timeoutMs: options.timeoutMs,
@@ -84,7 +87,7 @@ async function generateForJob(
             role,
             job.jobTitle,
             job.companyIntel,
-            { model: options.model, signal: options.signal }
+            { provider: options.provider, model: options.model, signal: options.signal }
           );
           progress("cover:done", jobKey);
           return { coverLetter, error: null };
@@ -144,6 +147,7 @@ export async function POST(req: NextRequest) {
     companyName,
     selectedRoles,
     generalMode,
+    provider: providerInput,
     model,
     enableCoverLetter,
     timeoutMs,
@@ -155,10 +159,16 @@ export async function POST(req: NextRequest) {
     companyName?: string;
     selectedRoles?: RoleType[];
     generalMode?: boolean;
+    provider?: string;
     model?: "haiku" | "sonnet" | "opus";
     enableCoverLetter?: boolean;
     timeoutMs?: number;
   };
+
+  // Falls back to the AGENT_PROVIDER env var, then "claude". Both providers run
+  // on their subscription login, never on an API key.
+  const provider = resolveProvider(isAgentProvider(providerInput) ? providerInput : undefined);
+  log(`provider=${provider}`);
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -253,6 +263,9 @@ export async function POST(req: NextRequest) {
                 };
                 const result = await generateForJob(aboutMe, job, role, {
                   signal,
+                  provider,
+                  model,
+                  timeoutMs,
                   skipCoverLetter: !enableCoverLetter,
                   onProgress: entryProgress,
                 });
@@ -285,6 +298,7 @@ export async function POST(req: NextRequest) {
               return generateForJob(aboutMe, job, role, {
                 skipCoverLetter: true,
                 signal,
+                provider,
                 model: "sonnet",
                 onProgress: progress,
               });
@@ -312,6 +326,9 @@ export async function POST(req: NextRequest) {
               const role = entry?.role || "software-engineer";
               return generateForJob(aboutMe, job, role, {
                 signal,
+                provider,
+                model,
+                timeoutMs,
                 skipCoverLetter: !enableCoverLetter,
                 onProgress: progress,
               });
@@ -330,6 +347,7 @@ export async function POST(req: NextRequest) {
           };
           const result = await generateForJob(aboutMe, job, role, {
             signal,
+            provider,
             model,
             skipCoverLetter: !enableCoverLetter,
             timeoutMs,
