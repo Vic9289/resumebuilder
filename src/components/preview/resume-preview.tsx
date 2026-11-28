@@ -99,15 +99,14 @@ function ResumePreview({ resume }: { resume: TailoredResume }) {
           </div>
         ) : null;
       case "skills": {
-        const s = resume.skills;
-        const has = s.technical.length > 0 || s.product.length > 0 || s.soft.length > 0;
-        return has ? (
+        const groups = (resume.skills || []).filter((group) => group?.items?.length);
+        return groups.length > 0 ? (
           <div key={key}>
             <h3 className="section-head">Skills</h3>
             <div className="space-y-0.5 text-[10.5px]">
-              {s.technical.length > 0 && <p><b>Technical:</b> {s.technical.join("  |  ")}</p>}
-              {s.product.length > 0 && <p><b>Product:</b> {s.product.join("  |  ")}</p>}
-              {s.soft.length > 0 && <p><b>Core:</b> {s.soft.join("  |  ")}</p>}
+              {groups.map((group, index) => (
+                <p key={index}><b>{group.label}:</b> {group.items.join("  |  ")}</p>
+              ))}
             </div>
           </div>
         ) : null;

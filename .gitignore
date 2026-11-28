@@ -32,6 +32,10 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
+
+# local resume data and application store — never commit personal resumes
+/.data/
 
 # vercel
 .vercel
